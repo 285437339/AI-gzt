@@ -33,6 +33,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQD
       try { body = JSON.parse(route.request().postData() || '{}'); } catch {}
       bodies.push(body);
       if (body.model === 'nano-banana-3') {
+        if (!body.prompt.includes('拆分')) return route.fulfill({ json: { status: 'succeeded', results: [layers[0]] } });
         splitCalls++;
         const data = splitCalls === 1 ? { id: 'split', status: 'running' } : { status: 'succeeded', results: layers.slice(0, 2) };
         return route.fulfill({ json: data });
@@ -80,6 +81,7 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQD
     await page.locator('#quantity').selectOption('4');
     await page.locator('#model').selectOption('nano-banana-3');
     assert.equal(await page.locator('#quantity').isVisible(), false);
+    await page.locator('#fields textarea').first().fill('将参考图拆分成透明图层');
     for (const count of [8, 2]) {
       await page.locator('#submit').click();
       await page.waitForFunction(n => tasks[0].model === 'nano-banana-3' && tasks[0].outputs.length === n && tasks[0].outputs.every(o => o.sourceImage?.startsWith('/generated-media/')), count);
@@ -97,6 +99,22 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQD
       assert.ok(['1K','2K','4K'].includes(bodies.at(-1).imageSize));
     }
     assert.equal(splitCalls, 2, '每次点击仅调用一次拆层接口');
+    await page.locator('#model').selectOption({ label: 'nano-banana-3 · 生图' });
+    assert.equal(await page.locator('#quantity').isVisible(), true);
+    await page.evaluate(() => deleteReference(0));
+    await page.locator('#fields textarea').first().fill('一朵白色山茶花');
+    await page.locator('#quantity').selectOption('2');
+    const before = bodies.length;
+    const expectedPrompt = await page.evaluate(() => promptFromValues(readValues()));
+    await page.locator('#submit').click();
+    await page.waitForFunction(() => tasks[0].prompt.includes('山茶花') && tasks[0].status === 'succeeded');
+    assert.equal(bodies.length - before, 2);
+    for (const request of bodies.slice(before)) {
+      assert.equal(request.model, 'nano-banana-3');
+      assert.equal(request.prompt, expectedPrompt);
+      assert.deepEqual(request.images, []);
+    }
+    assert.equal(await page.evaluate(() => tasks[0].outputs.length), 2);
     assert.deepEqual(errors, []);
     console.log('PASS: Grsai 参考图提交、单次拆层、即时与轮询结果、逐层透明 PNG 原图保存（模拟接口）。');
   } finally { await app.close(); }
