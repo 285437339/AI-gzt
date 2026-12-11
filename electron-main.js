@@ -5,16 +5,11 @@ const net = require('net');
 const path = require('path');
 
 const ROOT = __dirname;
-const UPDATE_RETRY_DELAYS = [30_000, 2 * 60_000, 10 * 60_000, 30 * 60_000];
-const UPDATE_CHECK_INTERVAL = 4 * 60 * 60 * 1000;
 let port = 4173;
 let mainWindow = null;
 let recoveryTimer = null;
 let recoveryInProgress = false;
 let updateCheckPromise = null;
-let updateRetryAttempt = 0;
-let updateRetryTimer = null;
-let updateIntervalTimer = null;
 let updateState = {
   supported: !!app.isPackaged,
   phase: app.isPackaged ? 'idle' : 'unsupported',
@@ -92,23 +87,7 @@ function readableUpdateError(error) {
   return detail.length > 220 ? `${detail.slice(0, 220)}…` : detail;
 }
 
-function clearUpdateRetry() {
-  if (updateRetryTimer) clearTimeout(updateRetryTimer);
-  updateRetryTimer = null;
-}
-
-function scheduleUpdateRetry() {
-  if (!app.isPackaged || app.isQuitting || updateRetryAttempt >= UPDATE_RETRY_DELAYS.length) return;
-  clearUpdateRetry();
-  const delay = UPDATE_RETRY_DELAYS[updateRetryAttempt];
-  updateRetryAttempt += 1;
-  updateRetryTimer = setTimeout(() => {
-    updateRetryTimer = null;
-    if (!app.isQuitting) performUpdateCheck(false);
-  }, delay);
-}
-
-async function performUpdateCheck(manual = false) {
+async function performUpdateCheck() {
   if (!app.isPackaged) {
     return publishUpdateState({
       supported: false,
@@ -119,32 +98,31 @@ async function performUpdateCheck(manual = false) {
     });
   }
   if (updateCheckPromise) return updateCheckPromise;
-  clearUpdateRetry();
+  if (['downloading', 'downloaded', 'installing'].includes(updateState.phase)) return updateSnapshot();
+
   publishUpdateState({
     supported: true,
     phase: 'checking',
-    status: manual ? '正在检查更新…' : '正在后台检查更新…',
+    status: '正在检查更新…',
     error: ''
   });
   updateCheckPromise = (async () => {
     try {
       const result = await autoUpdater.checkForUpdates();
       if (result?.isUpdateAvailable) {
-        updateRetryAttempt = 0;
         return publishUpdateState({
           supported: true,
           phase: 'available',
-          status: `发现新版本 ${result.updateInfo.version}，等待确认下载。`,
+          status: `发现新版本 ${result.updateInfo.version}，可点击下载更新。`,
           availableVersion: result.updateInfo.version,
           checkedAt: Date.now(),
           error: ''
         });
       }
-      updateRetryAttempt = 0;
       if (!result) {
         return publishUpdateState({
           supported: true,
-          phase: manual ? 'error' : 'idle',
+          phase: 'error',
           status: '更新服务暂时没有返回结果，请稍后重试。',
           checkedAt: Date.now(),
           error: 'no result'
@@ -167,24 +145,13 @@ async function performUpdateCheck(manual = false) {
         checkedAt: Date.now(),
         error: message
       });
-      scheduleUpdateRetry();
+
       return updateSnapshot();
     } finally {
       updateCheckPromise = null;
     }
   })();
   return updateCheckPromise;
-}
-
-function startUpdateChecks() {
-  if (!app.isPackaged) return;
-  updateState = { ...updateState, supported: true, phase: 'idle', status: '尚未检查更新。' };
-  setTimeout(() => {
-    if (!app.isQuitting) performUpdateCheck(false);
-  }, 8000);
-  updateIntervalTimer = setInterval(() => {
-    if (!app.isQuitting) performUpdateCheck(false);
-  }, UPDATE_CHECK_INTERVAL);
 }
 
 async function createWindow() {
@@ -275,25 +242,28 @@ async function createWindow() {
   if (app.isPackaged) {
     autoUpdater.autoDownload = false;
     autoUpdater.autoInstallOnAppQuit = false;
-    autoUpdater.on('update-available', info => {
-      updateRetryAttempt = 0;
-      clearUpdateRetry();
-      publishUpdateState({
-        supported: true,
-        phase: 'available',
-        status: `发现新版本 ${info.version}，是否立即下载？`,
-        availableVersion: info.version,
-        checkedAt: Date.now(),
-        error: ''
-      });
-      dialog.showMessageBox(win, { type: 'info', title: '发现新版本', message: `发现新版本 ${info.version}，是否立即下载？`, buttons: ['立即下载', '稍后'], defaultId: 0, cancelId: 1, noLink: true }).then(({ response }) => {
-        if (response === 0 && !win.isDestroyed()) {
-          publishUpdateState({ phase: 'downloading', status: '正在下载更新 0%', percent: 0 });
-          autoUpdater.downloadUpdate().catch(() => {});
-        } else {
-          publishUpdateState({ phase: 'available', status: `发现新版本 ${info.version}，已选择稍后。` });
-        }
-      }).catch(error => publishUpdateState({ phase: 'error', status: `更新提示失败：${readableUpdateError(error)}` }));
+    ipcMain.handle('workbench:download-update', async () => {
+      if (updateState.phase !== 'available') return updateSnapshot();
+      publishUpdateState({ phase: 'downloading', status: '正在下载更新…', percent: 0 });
+      try {
+        await autoUpdater.downloadUpdate();
+      } catch (error) {
+        publishUpdateState({ phase: 'error', status: readableUpdateError(error) });
+      }
+      return updateSnapshot();
+    });
+    ipcMain.handle('workbench:install-update', async () => {
+      if (updateState.phase !== 'downloaded') return updateSnapshot();
+      publishUpdateState({ phase: 'installing', status: '正在保存工作并重启更新…' });
+      try {
+        await flushBeforeClose();
+        closeAllowed = true;
+        autoUpdater.quitAndInstall();
+      } catch (error) {
+        closeAllowed = false;
+        publishUpdateState({ phase: 'downloaded', status: '重启更新失败：' + readableUpdateError(error) });
+      }
+      return updateSnapshot();
     });
     autoUpdater.on('download-progress', progress => {
       const percent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
@@ -308,17 +278,9 @@ async function createWindow() {
         win.setProgressBar(-1);
         win.setTitle('谢梦雄创作台');
       }
-      publishUpdateState({ phase: 'downloaded', status: '新版本已下载，重启后即可完成更新。', percent: 100, error: '' });
-      dialog.showMessageBox(win, { type: 'info', title: '更新已下载', message: '新版本已下载完成，重启工作台即可完成更新。', buttons: ['立即重启', '稍后'], defaultId: 0, cancelId: 1, noLink: true }).then(({ response }) => {
-        if (response === 0) {
-          flushBeforeClose().then(() => { closeAllowed = true; autoUpdater.quitAndInstall(); })
-            .catch(error => dialog.showMessageBox(win, {type:'error', message:'历史记录尚未保存，暂未重启更新。', detail:error.message}));
-        }
-      });
+      publishUpdateState({ phase: 'downloaded', status: '新版本已下载，可点击重启并安装。', percent: 100, error: '' });
     });
     autoUpdater.on('update-not-available', () => {
-      updateRetryAttempt = 0;
-      clearUpdateRetry();
       publishUpdateState({ supported: true, phase: 'current', status: '已是最新版本。', availableVersion: '', checkedAt: Date.now(), error: '' });
     });
     autoUpdater.on('error', error => {
@@ -330,12 +292,12 @@ async function createWindow() {
       publishUpdateState({ phase: 'error', status: `更新失败：${message}`, checkedAt: Date.now(), error: message });
       console.warn('自动更新失败:', error.message);
     });
-    startUpdateChecks();
+
   }
 }
 
 ipcMain.handle('workbench:update-status', () => updateSnapshot());
-ipcMain.handle('workbench:check-update', () => performUpdateCheck(true));
+ipcMain.handle('workbench:check-update', () => performUpdateCheck());
 ipcMain.handle('workbench:download-media', (event, value) => {
   const frame = event.senderFrame;
   if (event.sender !== mainWindow?.webContents || !frame || frame.parent ||
@@ -360,7 +322,4 @@ app.on('second-instance', () => {
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', () => {
   app.isQuitting = true;
-  clearUpdateRetry();
-  if (updateIntervalTimer) clearInterval(updateIntervalTimer);
-  updateIntervalTimer = null;
 });

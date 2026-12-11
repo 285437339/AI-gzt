@@ -22,14 +22,25 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQD
     await page.waitForSelector('#customTemplateSelect');
 
     const bodies = [];
+    const layers = await Promise.all(Array.from({ length: 8 }, async (_, r) => {
+      const png = await require('sharp')({ create: { width: 2, height: 2, channels: 4, background: { r: r * 30, g: 10, b: 20, alpha: 0.5 } } }).png().toBuffer();
+      return { url: 'data:image/png;base64,' + png.toString('base64') };
+    }));
+    let splitCalls = 0;
     // Every upstream call is mocked; the real Grsai API is never contacted.
     await page.route('**/v1/api/generate', async route => {
       let body = {};
       try { body = JSON.parse(route.request().postData() || '{}'); } catch {}
       bodies.push(body);
+      if (body.model === 'nano-banana-3') {
+        splitCalls++;
+        const data = splitCalls === 1 ? { id: 'split', status: 'running' } : { status: 'succeeded', results: layers.slice(0, 2) };
+        return route.fulfill({ json: data });
+      }
       await route.fulfill({ json: { id: 'grs-task-' + bodies.length, status: 'running', progress: 10 } });
     });
     await page.route('**/v1/api/result*', async route => {
+      if (route.request().url().includes('id=split')) return route.fulfill({ json: { data: { status: 'succeeded', results: layers } } });
       await route.fulfill({ json: { id: 'grs-task-1', status: 'succeeded', progress: 100, results: [{ url: 'data:image/png;base64,' + PIXEL }] } });
     });
 
@@ -53,8 +64,8 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQD
         select.dispatchEvent(new Event('change', { bubbles: true }));
       }, model);
       await page.locator('#fields textarea').first().fill('参考图转换测试 ' + model);
-      await page.locator('#submit').click();
       const expected = bodies.length + 1;
+      await page.locator('#submit').click();
       for (let waited = 0; bodies.length < expected && waited < 20000; waited += 250) await page.waitForTimeout(250);
       assert.equal(bodies.length, expected, `${model} 未提交生成请求`);
       const body = bodies.at(-1);
@@ -66,7 +77,27 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQD
       assert.equal((body.images[0] || '').startsWith('/cache-media/'), false, `${model} 不能把本地缓存路径发给上游`);
     }
 
+    await page.locator('#quantity').selectOption('4');
+    await page.locator('#model').selectOption('nano-banana-3');
+    assert.equal(await page.locator('#quantity').isVisible(), false);
+    for (const count of [8, 2]) {
+      await page.locator('#submit').click();
+      await page.waitForFunction(n => tasks[0].model === 'nano-banana-3' && tasks[0].outputs.length === n && tasks[0].outputs.every(o => o.sourceImage?.startsWith('/generated-media/')), count);
+      const card = page.locator('#list .task').first();
+      await card.locator('.result-output img').nth(count - 1).waitFor();
+      assert.equal(await card.locator('.result-output img').count(), count);
+      const originals = await page.evaluate(() => tasks[0].outputs.map(output => new URL(output.sourceImage, location.href).href));
+      for (const [index, url] of originals.entries()) {
+        const saved = await page.request.get(url);
+        assert.ok(saved.ok());
+        assert.deepEqual(await saved.body(), Buffer.from(layers[index].url.split(',')[1], 'base64'));
+      }
+      assert.match(bodies.at(-1).prompt, /拆分.*透明/);
+      assert.match(bodies.at(-1).images[0], /^data:image\//);
+      assert.ok(['1K','2K','4K'].includes(bodies.at(-1).imageSize));
+    }
+    assert.equal(splitCalls, 2, '每次点击仅调用一次拆层接口');
     assert.deepEqual(errors, []);
-    console.log('PASS: Grsai nano-banana-2 / nano-banana-2.1 与 gpt-image-2.5 均以 data URL 提交参考图，不再泄漏 /cache-media 本地路径。Model requests mocked; no paid calls.');
+    console.log('PASS: Grsai 参考图提交、单次拆层、即时与轮询结果、逐层透明 PNG 原图保存（模拟接口）。');
   } finally { await app.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
